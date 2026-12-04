@@ -195,3 +195,6 @@ python3 tests/test_jamwave.py
 The stand-in only has the calls the program uses, so the tests do not check the
 real device. Do a dry run on the device before the first transmission.
 
+## License
+
+MIT, see [LICENSE](LICENSE). 
