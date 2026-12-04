@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uhd-jammer"
+version = "1.0"
+description = "Jamming signal source on a UHD device (USRP B205mini/B206mini) for conducted GNSS and CRPA tests"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["numpy"]
+# The UHD Python API (module "uhd") is not on PyPI: install python3-uhd or build UHD
+# with ENABLE_PYTHON_API, and create any venv with --system-site-packages.
+
+[project.optional-dependencies]
+png = ["matplotlib"]
+
+[project.scripts]
+uhd-jammer = "uhd_jammer:main"
+jamwave = "jamwave:main"
+
+[tool.setuptools]
+py-modules = ["uhd_jammer", "jamwave"]
