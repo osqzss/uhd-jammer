@@ -159,6 +159,145 @@ class Files(unittest.TestCase):
         rc, _ = self.make("cw", "--offset", "1000", "--rate", str(RATE), "--length", "0.0015")
         self.assertEqual(rc, 0)
 
+    def tone_powers(self, z, freqs):
+        """Share of the total power in the FFT bin of each frequency."""
+        X = abs(np.fft.fft(z)) ** 2
+        f = np.fft.fftfreq(len(z), 1 / RATE)
+        return [X[np.argmin(abs(f - fk))] / X.sum() for fk in freqs], X, f
+
+    def test_multitone_comb(self):
+        rc, base = self.make("multitone", "--n-tones", "8", "--spacing", "250e3", "--rate", str(RATE),
+                             "--length", "0.01")
+        self.assertEqual(rc, 0)
+        z, side, _ = load(base)
+        want = [(i - 3.5) * 250e3 for i in range(8)]
+        self.assertEqual(side["tones_hz"], want)
+        share, X, _ = self.tone_powers(z, want)
+        self.assertAlmostEqual(sum(share), 1.0, delta=1e-4)      # nothing outside the tones
+        for s in share:
+            self.assertAlmostEqual(s, 1 / 8, delta=1e-3)
+        for d in side["tone_power_db"]:
+            self.assertAlmostEqual(d, -10 * np.log10(8), places=6)
+        self.assertAlmostEqual(side["rms_dbfs"], -15.0, delta=0.01)
+        self.assertLess(side["crest_db"], 4.0)                    # Schroeder phases
+        # seam: the file played twice is the same tones (no spread from a jump at the wrap)
+        share2, _, _ = self.tone_powers(np.concatenate([z, z]), want)
+        self.assertAlmostEqual(sum(share2), 1.0, delta=1e-4)
+
+    def test_multitone_phases_and_levels(self):
+        rc, base = self.make("multitone", "--n-tones", "16", "--spacing", "125e3", "--phases", "zero",
+                             "--rate", str(RATE), "--length", "0.002")
+        self.assertEqual(rc, 0)
+        _, side, _ = load(base)
+        self.assertAlmostEqual(side["crest_db"], 10 * np.log10(16), delta=0.1)
+        rc, base = self.make("multitone", "--tones=-300e3,100e3", "--tone-db", "0,-6", "--rate", str(RATE),
+                             "--length", "0.002")
+        self.assertEqual(rc, 0)
+        z, side, _ = load(base)
+        share, _, _ = self.tone_powers(z, [-300e3, 100e3])
+        self.assertAlmostEqual(10 * np.log10(share[1] / share[0]), -6.0, delta=0.01)
+        self.assertAlmostEqual(side["tone_power_db"][0], 10 * np.log10(share[0]), delta=0.01)
+        # random phases follow the seed
+        a = self.make("multitone", "--n-tones", "4", "--spacing", "100e3", "--phases", "random",
+                      "--rate", str(RATE), "--length", "0.001")[1]
+        pa = load(a)[1]["tone_phases_rad"]
+        b = self.make("multitone", "--n-tones", "4", "--spacing", "100e3", "--phases", "random",
+                      "--seed", "2", "--rate", str(RATE), "--length", "0.001")[1]
+        self.assertNotEqual(pa, load(b)[1]["tone_phases_rad"])
+
+    def test_multitone_refused(self):
+        r = str(RATE)
+        self.assertEqual(self.make("multitone", "--rate", r)[0], 2)                                # no tones
+        self.assertEqual(self.make("multitone", "--tones", "1e3,1e3", "--rate", r)[0], 2)          # repeated
+        self.assertEqual(self.make("multitone", "--tones", "2.5e6", "--rate", r)[0], 2)            # outside
+        self.assertEqual(self.make("multitone", "--tones", "1.5e6", "--offset", "1e6", "--rate", r)[0], 2)
+        self.assertEqual(self.make("multitone", "--tones", "1e3,2e3", "--tone-db", "0", "--rate", r)[0], 2)
+        self.assertEqual(self.make("multitone", "--tones", "1e3", "--n-tones", "2", "--spacing", "1e3",
+                                   "--rate", r)[0], 2)
+        self.assertEqual(self.make("multitone", "--tones", "123.456", "--rate", r, "--length", "0.001")[0], 2)
+        self.assertEqual(self.make("multitone", "--n-tones", "21", "--spacing", "100e3", "--phases", "zero",
+                                   "--rms-dbfs", "-6", "--rate", r, "--length", "0.001")[0], 2)   # clips
+
+    def test_hop(self):
+        dwell = 1e-3
+        rc, base = self.make("hop", "--hop-span", "2e6", "--hop-step", "100e3", "--dwell", str(dwell),
+                             "--rate", str(RATE), "--length", "0.05")
+        self.assertEqual(rc, 0)
+        z, side, _ = load(base)
+        m = int(RATE * dwell)
+        chans = [(i - 10) * 100e3 for i in range(21)]
+        self.assertEqual(side["hop_freqs_hz"], chans)
+        self.assertEqual(side["hops"], 63)                       # whole rounds that fill 0.05 s
+        self.assertEqual(len(z), 63 * m)
+        seq = side["hop_sequence"]
+        for r in range(3):                                       # each channel once per round
+            self.assertEqual(sorted(seq[21 * r:21 * r + 21]), list(range(21)))
+        for i in range(len(seq)):                                # no repeat, also across the wrap
+            self.assertNotEqual(seq[i], seq[i - 1])
+        self.assertLess(side["crest_db"], 0.05)
+        # each dwell is one tone at its channel
+        fi = np.angle(z[1:] * np.conj(z[:-1])) * RATE / (2 * np.pi)
+        for h, c in enumerate(seq):
+            self.assertLess(abs(fi[h * m:(h + 1) * m - 1] - chans[c]).max(), 50.0)   # int16 rounding
+        # phase continuous at every hop and at the wrap: the step at a boundary is the
+        # step of the channel that ends there
+        zz = np.concatenate([z, z[:1]])
+        for h, c in enumerate(seq):
+            e = (h + 1) * m
+            step = np.angle(zz[e] / zz[e - 1]) * RATE / (2 * np.pi)
+            self.assertAlmostEqual(step, chans[c], delta=50.0)
+
+    def test_hop_sweep_and_hops(self):
+        rc, base = self.make("hop", "--hop-freqs=-200e3,0,300e3", "--dwell", "1e-4", "--order", "sweep",
+                             "--hops", "6", "--rate", str(RATE), "--length", "0.0001")
+        self.assertEqual(rc, 0)
+        z, side, _ = load(base)
+        self.assertEqual(side["hop_sequence"], [0, 1, 2, 0, 1, 2])
+        self.assertEqual(len(z), 6 * 400)
+        self.assertAlmostEqual(side["hop_rate_hz"], 1e4)
+        # the same seed gives the same file, another seed another order
+        a = load(self.make("hop", "--hop-span", "1e6", "--hop-step", "100e3", "--dwell", "1e-4",
+                           "--rate", str(RATE), "--length", "0.001")[1])[1]
+        b = load(self.make("hop", "--hop-span", "1e6", "--hop-step", "100e3", "--dwell", "1e-4",
+                           "--rate", str(RATE), "--length", "0.001")[1])[1]
+        c = load(self.make("hop", "--hop-span", "1e6", "--hop-step", "100e3", "--dwell", "1e-4",
+                           "--seed", "7", "--rate", str(RATE), "--length", "0.001")[1])[1]
+        self.assertEqual(a["sha256"], b["sha256"])
+        self.assertNotEqual(a["hop_sequence"], c["hop_sequence"])
+
+    def test_hop_long_sequence_left_out(self):
+        rc, base = self.make("hop", "--hop-span", "200e3", "--hop-step", "100e3", "--dwell", "1e-5",
+                             "--rate", str(RATE), "--length", "0.02")
+        self.assertEqual(rc, 0)
+        _, side, _ = load(base)
+        self.assertEqual(side["hops"], 2001)
+        self.assertIsInstance(side["hop_sequence"], str)
+
+    def test_hop_refused(self):
+        r = str(RATE)
+        self.assertEqual(self.make("hop", "--hop-span", "2e6", "--hop-step", "100e3", "--rate", r)[0], 2)  # dwell
+        self.assertEqual(self.make("hop", "--dwell", "1e-3", "--rate", r)[0], 2)                         # channels
+        self.assertEqual(self.make("hop", "--hop-freqs", "1e3", "--dwell", "1e-3", "--rate", r)[0], 2)   # one
+        self.assertEqual(self.make("hop", "--hop-freqs=-1500,1500", "--dwell", "1e-3", "--rate", r)[0], 2)
+        self.assertEqual(self.make("hop", "--hop-span", "2e6", "--hop-step", "300e3", "--dwell", "1e-3",
+                                   "--rate", r)[0], 2)                                                   # grid
+        self.assertEqual(self.make("hop", "--hop-span", "5e6", "--hop-step", "100e3", "--dwell", "1e-3",
+                                   "--rate", r)[0], 2)                                                   # outside
+        self.assertEqual(self.make("hop", "--hop-freqs", "0,1e3", "--dwell", "1e-3", "--hops", "3",
+                                   "--rate", r)[0], 2)                                                   # 2 ch, odd
+        self.assertEqual(self.make("hop", "--hop-freqs", "0,1e3", "--dwell", "1.00001e-3", "--rate", r)[0], 2)
+
+    def test_hop_order_no_repeats(self):
+        rng = np.random.default_rng(3)
+        for nch in (2, 3, 5, 21):
+            for hops in (2, 3, 4, 7, 22, 43, 100):
+                if nch == 2 and hops % 2:
+                    continue
+                with self.subTest(nch=nch, hops=hops):
+                    s = tw.hop_order(nch, hops, "random", rng)
+                    self.assertEqual(len(s), hops)
+                    self.assertTrue(all(s[i] != s[i - 1] for i in range(hops)))
+
     def test_bad_args(self):
         self.assertEqual(self.make("noise", "--rate", str(RATE))[0], 2)                  # no bw
         self.assertEqual(self.make("noise", "--bw", "5e6", "--rate", str(RATE))[0], 2)   # bw >= rate

@@ -24,8 +24,15 @@ Frequency guard: the band freq +/- rate / 2 must lie inside one --band (default
 L1, 1559 to 1610 MHz) or inside --freq-range LO:HI. Bands: %(bands)s.
 
 Without --on this is a dry run: the device is opened, its TX gain range, antennas,
-frequency and rate ranges are read and checked against the request, and nothing is
-tuned or streamed. With --on it transmits and needs:
+frequency and rate ranges and USB link are read and checked against the request,
+and nothing is tuned or streamed.
+
+USB link: a B200-series device can come up on USB 2 without any error, even on a
+USB 3 cable and port. The link speed UHD found (/mboards/N/usb_version in the
+device tree, what UHD prints as "Operating over USB N") is logged, and the run ends
+before anything is tuned if it is below --min-usb (default 3; --min-usb 2 accepts
+USB 2, which carries about 8 MSPS at most). Devices that are not on USB have no
+such entry; the check is then skipped and that is logged. With --on it transmits and needs:
   --ext-att DB    attenuation between the USRP and the device under test, as cabled
                   (the operator's statement); refused below --min-ext-att
                   (default 40 dB)
@@ -62,7 +69,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.0"
+VERSION = "1.1"
 BUF = 10000              # samples per send call
 MAX_LO_OFFSET = 30e6
 DEFAULT_MIN_EXT_ATT = 40.0
@@ -134,6 +141,19 @@ def check_band(freq, rate, ranges):
     raise ValueError("%.6f to %.6f MHz (freq +/- rate / 2) is not inside %s" % (
         lo_s / 1e6, hi_s / 1e6, " or ".join("%s (%.3f to %.3f MHz)" % (n, a / 1e6, b / 1e6)
                                          for n, a, b in ranges)))
+
+
+def usb_links(usrp):
+    """[(mboard, usb_version)] from the device tree, for every mboard that has a
+    usb_version entry (UHD b200_impl.cpp creates /mboards/N/usb_version, 2 or 3).
+    Empty for devices that are not on USB."""
+    tree = usrp.get_tree()
+    links = []
+    for mb in tree.list("/mboards"):
+        path = "/mboards/%s/usb_version" % mb
+        if tree.exists(path):
+            links.append((mb, int(tree.access_int(path).get())))
+    return links
 
 
 def load_waveform(path, rate=None):
@@ -215,6 +235,8 @@ def main(argv=None):
     ap.add_argument("--min-ext-att", type=float, default=DEFAULT_MIN_EXT_ATT,
                     help="lowest --ext-att accepted (default %g dB)" % DEFAULT_MIN_EXT_ATT)
     ap.add_argument("--max-gain", type=float)
+    ap.add_argument("--min-usb", type=int, choices=(2, 3), default=3,
+                    help="lowest USB version accepted for a USB device (default 3)")
     ap.add_argument("--log", default=None)
     a = ap.parse_args(argv)
     argv_text = " ".join(sys.argv[1:] if argv is None else argv)
@@ -313,6 +335,14 @@ def main(argv=None):
         out("device: %s" % usrp.get_pp_string().strip().replace("\n", " | "))
         out("TX gain range %g to %g dB, step %g; antennas %s; freq %.0f to %.0f Hz" % (
             gmin, gmax, gstep, ",".join(ants), frange.start(), frange.stop()))
+        links = usb_links(usrp)
+        if not links:
+            out("link: no usb_version in the device tree (not a USB device); USB check skipped")
+        for mb, v in links:
+            out("link: USB %d (mboard %s), --min-usb %d" % (v, mb, a.min_usb))
+            if v < a.min_usb:
+                raise RuntimeError("mboard %s is on USB %d, below --min-usb %d; reconnect the device "
+                                   "(check with uhd_usrp_probe) or give --min-usb 2" % (mb, v, a.min_usb))
         if a.ant not in ants:
             raise RuntimeError("antenna '%s' is not one of %s" % (a.ant, ants))
         if not frange.start() <= a.freq <= frange.stop():

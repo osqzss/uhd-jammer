@@ -68,7 +68,23 @@ class _Stream:
         time.sleep(0.01)
         return buf.shape[1]
 
+class _Prop:
+    def __init__(self, v): self.v = v
+    def get(self): return self.v
+
+class _Tree:
+    # /mboards/0/usb_version as UHD b200_impl.cpp creates it: 3, 2 with flag usb2,
+    # absent with flag no_usb (a device that is not on USB)
+    def list(self, path): return ["0"]
+    def exists(self, path):
+        return path == "/mboards/0/usb_version" and not flag("no_usb")
+    def access_int(self, path):
+        if not self.exists(path):
+            raise RuntimeError("LookupError: Path not found: " + path)
+        return _Prop(2 if flag("usb2") else 3)
+
 class _Usrp:
+    def get_tree(self): return _Tree()
     def __init__(self, args):
         if flag("no_device"):
             raise RuntimeError("LookupError: KeyError: No devices found for ----->")
@@ -234,6 +250,33 @@ class DryRun(Base):
         rc, out, err = self.run_j(["--gain", "95"])
         self.assertEqual(rc, 1)
         self.assertIn("outside the device range", out)
+
+    def test_usb_link(self):
+        rc, out, err = self.run_j([])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("link: USB 3 (mboard 0), --min-usb 3", out)
+        self.flag("usb2")
+        rc, out, err = self.run_j([])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("ERROR: RuntimeError: mboard 0 is on USB 2, below --min-usb 3", out)
+        self.assertNotIn("dry run: nothing tuned", out)
+        rc, out, err = self.run_j(["--min-usb", "2"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("link: USB 2 (mboard 0), --min-usb 2", out)
+        self.flag("no_usb")
+        rc, out, err = self.run_j([])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("USB check skipped", out)
+
+    def test_usb2_refused_before_tuning(self):
+        self.flag("usb2")
+        rc, out, err = self.run_j(ON[2:] + ["--gain", "30"])
+        self.assertEqual(rc, 1, out + err)
+        ops = [c["op"] for c in self.calls()]
+        for op in ("ant", "rate", "freq", "stream", "sob"):
+            self.assertNotIn(op, ops)
+        self.assertEqual(self.calls()[-1], {"op": "gain", "gain": 0.0})
+        self.assertIn("JAMMER OFF", out)
 
     def test_no_device(self):
         self.flag("no_device")
@@ -537,7 +580,7 @@ class RawWaveform(Base):
         rc, out, err = self.run_j(["--waveform", base + ".sc16", "--freq", "1575.42e6"])
         self.assertEqual(rc, 0, out + err)
         self.assertIn("kind noise", out)
-        self.assertIn('"generator": "jamwave v1"', out)
+        self.assertIn('"generator": "jamwave v', out)
 
 
 if __name__ == "__main__":

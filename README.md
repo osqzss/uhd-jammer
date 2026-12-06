@@ -5,9 +5,9 @@ CRPAs. Two programs:
 
 - `uhd_jammer.py` transmits a CW tone or loops an I/Q waveform file, with a gain
   schedule, stdin/FIFO control, timestamped logs and fail-safe shutdown.
-- `jamwave.py` makes waveform files: CW, band-limited noise, PN (BPSK), and linear
-  chirp, each optionally pulsed, frequency-shifted and low-pass filtered. Every
-  file loops without a seam.
+- `jamwave.py` makes waveform files: CW, band-limited noise, PN (BPSK), linear
+  chirp, multi-tone CW and frequency-hopping CW, each optionally pulsed,
+  frequency-shifted and low-pass filtered. Every file loops without a seam.
 
 Tested with the USRP B205mini and B206mini. Any single-channel UHD device should
 work; use `--channel` on multi-channel devices.
@@ -87,6 +87,21 @@ Without `--on` the program only does a dry run. With `--on` it requires:
   `--gain` or `--schedule` are refused before the device is opened; a higher
   `gain` command at run time is refused and logged.
 
+### USB link
+
+A B200-series device (B205mini, B206mini, B200, B210) can come up on USB 2 without
+any error, even on a USB 3 cable and port; USB 2 carries about 8 MSPS at most. The
+program reads the link speed UHD found (`/mboards/N/usb_version` in the device
+tree, what UHD prints as `Operating over USB N`), logs it as
+`link: USB 3 (mboard 0), --min-usb 3`, and ends the run (exit 1, before anything is
+tuned or streamed, in a dry run too) if it is below `--min-usb` (default 3).
+`--min-usb 2` accepts USB 2. Devices that are not on USB have no such entry; the
+check is then skipped and logged.
+
+If a device is refused: unplug and reconnect it, run `uhd_usrp_probe` (which loads
+the firmware; before that the device always shows as USB 2 in `lsusb -t`), and
+check for `Operating over USB 3`.
+
 ### Control
 
 States are a gain in dB (streaming) or `off` (burst ended, gain at the device
@@ -114,6 +129,7 @@ Each line on stdout (and in `--log FILE`) is `ISO-time unix-time message`. Lines
 can parse:
 
 ```
+... link: USB 3 (mboard 0), --min-usb 3
 ... T0 (start|command)
 ... STATE gain 30 dB (schedule 60 s); underflows 0, seq errors 0, other events 0
 ... STATE off (command); gain reads 0 dB; underflows 0, ...
@@ -122,8 +138,8 @@ can parse:
 ... JAMMER OFF: burst ended, gain at minimum, device closed
 ```
 
-Exit codes: 0 normal, 1 device or runtime error, 2 refused before the device was
-opened.
+Exit codes: 0 normal, 1 device or runtime error (including a USB link below
+`--min-usb`), 2 refused before the device was opened.
 
 ## jamwave.py
 
@@ -137,11 +153,28 @@ jamwave.py KIND --rate HZ --out PATH [options]
 | `noise` | `--bw HZ` 99 % power bandwidth (brick-wall) |
 | `pn` | `--chip-rate HZ` (default 1.023e6), rate must be a whole multiple; `--no-filter` keeps rectangular chips |
 | `chirp` | `--span HZ`, `--period S` (sawtooth, phase continuous) |
+| `multitone` | `--tones F1,F2,...` or `--n-tones N --spacing HZ` (comb centred on 0); `--tone-db L1,L2,...` relative levels (default equal); `--phases schroeder` (default, crest factor about 2 to 3 dB), `zero` (crest 10 log10 N) or `random` (from `--seed`) |
+| `hop` | CW tone hopping over `--hop-freqs F1,F2,...` or a grid of `--hop-step HZ` over `--hop-span HZ` centred on 0; `--dwell S` on each channel; `--order random` (default) or `sweep`; `--hops N` hops per cycle (default: whole rounds that fill `--length`) |
 
 For every kind: `--pulse-period S --duty D` (gated, level is the level during the
 pulse), `--offset HZ`, `--lowpass HZ`, `--length S` (default 1, rounded up to whole
-periods so the file loops without a seam), `--rms-dbfs` (default -15 for noise,
--6.02 otherwise), `--seed`, `--no-png`.
+periods so the file loops without a seam), `--rms-dbfs` (default -15 for noise and
+multitone, -6.02 otherwise), `--seed`, `--no-png`. Write a list that starts with a
+minus sign with `=`, e.g. `--tones=-500e3,500e3`.
+
+Multi-tone: every tone must make whole cycles in the file (tones on a common grid,
+e.g. multiples of 1 kHz). The sidecar gives the tones, their phases and each
+tone's share of the total power (`tone_power_db`, -10 log10 N for equal tones), so
+J/N can be given per tone or in total.
+
+Hopping: every channel must be a multiple of 1 / dwell (e.g. 1 kHz for a 1 ms
+dwell), so each dwell holds whole cycles and the phase is continuous at every hop
+and at the file wrap. In random order each channel comes once per round, never
+twice in a row (also across the wrap). The sidecar gives the hop rate, the cycle
+length and the channel sequence (`hop_sequence`, channel indices; left out above
+1000 hops, as `uhd_jammer.py` logs the sidecar). Hops stay inside +/- rate / 2:
+`uhd_jammer.py` does not retune while streaming. A 2.1 s file at 8 MSPS needs
+about 1.8 GB of memory to generate and 134 MB in `uhd_jammer.py`.
 
 The output is `PATH.sc16`, `PATH.json` (parameters, measured rms, peak, crest
 factor, 99 % bandwidth, centroid, sha256) and `PATH.png` (PSD). A file that would
@@ -150,7 +183,7 @@ clip is refused. See [Examples](#examples) for a ready-made set.
 ## Examples
 
 `examples/gnss_set.sh` runs `jamwave.py` 18 times to build a standard set of L1
-jamming waveforms (about 1 minute). It is the set used in the pluto-crpa T5b tests:
+jamming waveforms (about 1 minute): 
 noise of several widths, a GPS-like PN code, chirps, and pulsed signals.
 
 ```
@@ -183,6 +216,23 @@ The same gain gives different jamming power for different waveforms (noise sits
 about 9 dB below the CW level). Calibrate J/N per waveform at the device under
 test.
 
+`examples/hop_mt_set.sh [OUTDIR]` builds 12 files (about 1 minute) for testing
+the CW defences of a COTS receiver (interference detection, notch filters), all
+at 8 MSPS over +/- 1 MHz (the GPS C/A main lobe):
+
+| Files | Waveform |
+|---|---|
+| `H-10us`, `H-100us`, `H-1ms`, `H-10ms`, `H-100ms` | CW hopping over 21 channels (-1 to +1 MHz, 100 kHz steps), random order, dwell 10 us to 100 ms. 10 us is much shorter than the 1 ms C/A code; 10 to 100 ms is long enough for loops and notch filters to follow. `H-10us` is low-passed to +/-1.2 MHz. |
+| `HS-1ms` | The same channels swept in ascending order, 1 ms dwell |
+| `MT2`, `MT4`, `MT8`, `MT16` | 2 / 4 / 8 / 16 tones spaced 2 MHz / N, Schroeder phases, the same total power. Past the receiver's number of notch filters the jamming should get worse sharply. |
+| `MT21` | All 21 hop channels at once: the limit of fast hopping |
+| `MT8c` | 8 tones 10 kHz apart around +200 kHz: one notch may cover all of them |
+
+Hop files are at -6.02 dBFS (constant envelope, like CW), multi-tone files at
+-15 dBFS rms. For a u-blox receiver, log UBX-MON-RF (`jamInd`, `jammingState`;
+UBX-MON-HW on M8) with interference monitoring enabled, next to C/N0 and the
+position.
+
 ## Tests
 
 No USRP and no RF are needed; a stand-in `uhd` module records the calls.
@@ -198,3 +248,4 @@ real device. Do a dry run on the device before the first transmission.
 ## License
 
 MIT, see [LICENSE](LICENSE). 
+
