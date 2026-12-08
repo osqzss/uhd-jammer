@@ -102,6 +102,25 @@ If a device is refused: unplug and reconnect it, run `uhd_usrp_probe` (which loa
 the firmware; before that the device always shows as USB 2 in `lsusb -t`), and
 check for `Operating over USB 3`.
 
+### Device arguments
+
+`--args` is passed to UHD unchanged, as the device address of `MultiUSRP`. Use it
+to pick one device when several are connected, and to give device options such
+as the FPGA image.
+
+A B210 clone that needs its own FPGA image, selected by serial number:
+
+```
+uhd_find_devices                      # find the serial
+uhd_usrp_probe --args "serial=XXXXXXXX,fpga=/opt/b210clone/usrp_b210_fpga.bin"
+./uhd_jammer.py --args "serial=XXXXXXXX,fpga=/opt/b210clone/usrp_b210_fpga.bin" \
+    --freq 1575.62e6 --gain 30        # dry run
+```
+
+- Give the image as an absolute path with no commas (UHD splits the device
+  address at commas).
+- `--channel 0` is the TX/RX port of RF A, `--channel 1` that of RF B.
+
 ### Control
 
 States are a gain in dB (streaming) or `off` (burst ended, gain at the device
